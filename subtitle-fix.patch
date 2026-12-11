@@ -1,0 +1,109 @@
+diff --git a/TVHeadEnd/Configuration/PluginConfiguration.cs b/TVHeadEnd/Configuration/PluginConfiguration.cs
+index ed5f552..4b3c7ef 100644
+--- a/TVHeadEnd/Configuration/PluginConfiguration.cs
++++ b/TVHeadEnd/Configuration/PluginConfiguration.cs
+@@ -43,6 +43,7 @@ public class PluginConfiguration : BasePluginConfiguration
+         public int HTSPHealthLogIntervalSeconds { get; set; }
+         public bool HTSPSignalHealthLoggingEnabled { get; set; }
+         public bool HTSPDetailedDiagnostics { get; set; }
++        public bool HTSPExposeSubtitleStreams { get; set; }
+ 
+         public PluginConfiguration()
+         {
+@@ -89,6 +90,14 @@ private void ApplyDefaults()
+             HTSPHealthLogIntervalSeconds = 30;
+             HTSPSignalHealthLoggingEnabled = true;
+             HTSPDetailedDiagnostics = false;
++
++            // Off by default: exposing embedded DVB subtitle/teletext tracks
++            // causes Jellyfin to burn them into the video via an ffmpeg
++            // overlay filter for Live TV, which can hang the transcode on
++            // some builds/hardware. Enable only if you specifically want
++            // selectable subtitles on Live TV and have verified it's stable
++            // on your server.
++            HTSPExposeSubtitleStreams = false;
+         }
+     }
+ }
+diff --git a/TVHeadEnd/HtspLiveStream.cs b/TVHeadEnd/HtspLiveStream.cs
+index dd2da88..86d8fb5 100644
+--- a/TVHeadEnd/HtspLiveStream.cs
++++ b/TVHeadEnd/HtspLiveStream.cs
+@@ -2774,13 +2774,30 @@ private void UpdateMediaSourceStreamMetadata(IReadOnlyList<HtspTransportStreamMu
+                 return;
+             }
+ 
++            var exposeSubtitles = Plugin.Instance?.Configuration?.HTSPExposeSubtitleStreams ?? false;
+             var mediaStreams = new List<MediaStream>();
+             MediaStream firstAudioStream = null;
+             var ffmpegStreamIndex = 0;
++            var skippedSubtitleStreams = 0;
+ 
+             foreach (var stream in streams.OrderBy(i => i.Index))
+             {
+                 var mediaStream = CreateMediaStream(stream, ffmpegStreamIndex);
++                if (mediaStream != null && mediaStream.Type == MediaStreamType.Subtitle && !exposeSubtitles)
++                {
++                    // Don't expose DVB subtitle/teletext tracks to Jellyfin at all.
++                    // Their presence in MediaSource.MediaStreams triggers Jellyfin's
++                    // subtitle burn-in path for Live TV (an ffmpeg overlay filter
++                    // compositing the subtitle bitmap onto the video), which can
++                    // stall the transcode indefinitely on some builds/hardware
++                    // even when no subtitle track was actually requested. Skipping
++                    // the stream here avoids ffmpeg ever seeing it. TVHeadend's own
++                    // web player and TVHeadend-side subtitle handling are unaffected.
++                    skippedSubtitleStreams++;
++                    ffmpegStreamIndex++;
++                    continue;
++                }
++
+                 if (mediaStream != null)
+                 {
+                     if (mediaStream.Type == MediaStreamType.Audio && firstAudioStream == null)
+@@ -2795,6 +2812,14 @@ private void UpdateMediaSourceStreamMetadata(IReadOnlyList<HtspTransportStreamMu
+                 ffmpegStreamIndex++;
+             }
+ 
++            if (skippedSubtitleStreams > 0)
++            {
++                _logger.LogInformation(
++                    "HTSP subscription {SubscriptionId}: skipped exposing {Count} DVB subtitle/teletext stream(s) to Jellyfin (HTSPExposeSubtitleStreams is disabled)",
++                    _subscriptionId,
++                    skippedSubtitleStreams);
++            }
++
+             if (mediaStreams.Count == 0)
+             {
+                 _logger.LogWarning("HTSP subscription {SubscriptionId} did not expose any playable audio/video/subtitle stream metadata to Jellyfin", _subscriptionId);
+diff --git a/TVHeadEnd/Web/tvheadend.html b/TVHeadEnd/Web/tvheadend.html
+index 4d7787b..96c04c9 100644
+--- a/TVHeadEnd/Web/tvheadend.html
++++ b/TVHeadEnd/Web/tvheadend.html
+@@ -153,6 +153,7 @@
+                         <div class="selectContainer"><select is="emby-select" id="selChannelType" label="Channels tagged Other"><option>TV</option><option>Radio</option><option>Ignore</option></select></div>
+                         <div class="checkboxContainer"><label><input is="emby-checkbox" type="checkbox" id="chkHideRecordingsChannel" /><span>Hide TVHeadend Recordings channel</span></label></div>
+                         <div class="checkboxContainer checkboxContainer-withDescription tvhExperimental"><label><input is="emby-checkbox" type="checkbox" id="chkForceDeinterlace" /><span>Force deinterlacing for all channels and recordings</span></label><div class="fieldDescription checkboxFieldDescription">Experimental. Requires a Jellyfin server restart.</div></div>
++                        <div class="checkboxContainer checkboxContainer-withDescription tvhExperimental"><label><input is="emby-checkbox" type="checkbox" id="chkHTSPExposeSubtitleStreams" /><span>Expose DVB subtitle/teletext tracks for Live TV</span></label><div class="fieldDescription checkboxFieldDescription">Off by default. When enabled, embedded DVB subtitle and teletext tracks are exposed to Jellyfin. On many builds/hardware this makes Jellyfin burn Live TV subtitles into the picture via an ffmpeg overlay filter, which can stall playback indefinitely on some channels. Leave disabled unless you specifically need selectable Live TV subtitles and have confirmed it's stable on your server.</div></div>
+                     </div>
+                 </details>
+ 
+diff --git a/TVHeadEnd/Web/tvheadend.js b/TVHeadEnd/Web/tvheadend.js
+index 681802b..1530e92 100644
+--- a/TVHeadEnd/Web/tvheadend.js
++++ b/TVHeadEnd/Web/tvheadend.js
+@@ -70,6 +70,7 @@ export default function (view, params) {
+         page.querySelector('#chkHideRecordingsChannel').checked = values.HideRecordingsChannel === true;
+         page.querySelector('#selStreamingMethod').value = getStreamingMethod(values);
+         page.querySelector('#chkForceDeinterlace').checked = values.ForceDeinterlace === true;
++        page.querySelector('#chkHTSPExposeSubtitleStreams').checked = values.HTSPExposeSubtitleStreams === true;
+         loadQueueDepth(page.querySelector('#txtHTSPQueueDepth'), values.HTSPQueueDepth);
+         page.querySelector('#txtHTSPInitialTuneBufferMs').value = Number.isFinite(values.HTSPInitialTuneBufferMs) ? values.HTSPInitialTuneBufferMs : 0;
+         page.querySelector('#txtHTSPStallTimeoutSeconds').value = Number.isFinite(values.HTSPStallTimeoutSeconds) ? values.HTSPStallTimeoutSeconds : 15;
+@@ -263,6 +264,7 @@ export default function (view, params) {
+             config.HideRecordingsChannel = form.querySelector('#chkHideRecordingsChannel').checked;
+             config.StreamingMethod = form.querySelector('#selStreamingMethod').value;
+             config.ForceDeinterlace = form.querySelector('#chkForceDeinterlace').checked;
++            config.HTSPExposeSubtitleStreams = form.querySelector('#chkHTSPExposeSubtitleStreams').checked;
+             config.HTSPQueueDepth = saveQueueDepth(form.querySelector('#txtHTSPQueueDepth'));
+             config.HTSPInitialTuneBufferMs = intValue(form.querySelector('#txtHTSPInitialTuneBufferMs'), 0, 0, 3000);
+             config.HTSPStallTimeoutSeconds = intValue(form.querySelector('#txtHTSPStallTimeoutSeconds'), 15, 0, 120);
